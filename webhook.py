@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""GitHub webhook receiver for Matrimony auto-deploy.
+
+Runs on the Incus host. Validates the GitHub HMAC signature against the secret
+in /opt/matrimony-hook/.webhook-secret. When the `Image` workflow completes
+successfully on main (meaning ghcr.io/communitypokeorg/matrimony:latest was
+just rebuilt), replies 200 immediately and redeploys in the background:
+refresh the local image copy, `incus rebuild` the container, start it.
+
+Run as a systemd service (matrimony-hook.service).
+"""
+import hashlib
+import hmac
+import json
+import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+SECRET_FILE = '/opt/matrimony-hook/.webhook-secret'
+PORT = 8394
+LOG = '/var/log/matrimony-hook.log'
+REMOTE_IMAGE = 'ghcr-auth:communitypokeorg/matrimony'
+LOCAL_ALIAS = 'matrimony'
+INSTANCE = 'matrimony-v2'
+
+
+def log(msg):
+    with open(LOG, 'a') as f:
+        f.write(msg + '\n')
+
+
+def run(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL)
+    log('[hook] $ %s\n%s%s' % (' '.join(cmd), r.stdout[-2000:], r.stderr[-2000:]))
+    return r.returncode
+
+
+def update_bot():
+    try:
+        log('[hook] starting deploy')
+        if run(['incus', 'image', 'copy', REMOTE_IMAGE, 'local:', '--refresh', '--alias', LOCAL_ALIAS]) != 0:
+            log('[hook] image refresh FAILED, aborting')
+            return
+        if run(['incus', 'rebuild', '-f', LOCAL_ALIAS, INSTANCE]) != 0:
+            log('[hook] rebuild FAILED, aborting')
+            return
+        rc = run(['incus', 'start', INSTANCE])
+        log('[hook] deploy %s' % ('done' if rc == 0 else 'START FAILED rc=%d' % rc))
+    except Exception as e:
+        log('[hook] deploy error: %r' % e)
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        body = b'ok\n'
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/plain')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        length = int(self.headers.get('Content-Length', 0))
+        body = self.rfile.read(length) if length else b''
+        sig = self.headers.get('X-Hub-Signature-256', '')
+        try:
+            secret = open(SECRET_FILE, 'rb').read().strip()
+        except OSError:
+            secret = b''
+        mac = hmac.new(secret, body, hashlib.sha256)
+        expected = 'sha256=' + mac.hexdigest()
+        if not secret or not sig or not hmac.compare_digest(expected, sig):
+            log('[hook] BAD signature from %s' % self.headers.get('X-Forwarded-For', self.client_address[0]))
+            self.send_response(403)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        event = self.headers.get('X-GitHub-Event', '')
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            payload = {}
+        log('[hook] event=%s' % event)
+        if event == 'workflow_run':
+            wr = payload.get('workflow_run') or {}
+            if (payload.get('action') == 'completed'
+                    and wr.get('conclusion') == 'success'
+                    and wr.get('head_branch') == 'main'
+                    and 'image' in (wr.get('name') or '').lower()):
+                threading.Thread(target=update_bot, daemon=True).start()
+        out = b'accepted\n'
+        self.send_response(202)
+        self.send_header('Content-Type', 'text/plain')
+        self.send_header('Content-Length', str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+if __name__ == '__main__':
+    log('[hook] listening on 0.0.0.0:%d' % PORT)
+    ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()
