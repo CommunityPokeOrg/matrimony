@@ -33,7 +33,7 @@ def log(msg):
 
 def run(cmd):
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL)
-    log('[hook] $ %s\n%s%s' % (' '.join(cmd), r.stdout[-2000:], r.stderr[-2000:]))
+    log('[hook] $ {}\n{}{}'.format(' '.join(cmd), r.stdout[-2000:], r.stderr[-2000:]))
     return r.returncode
 
 
@@ -67,9 +67,9 @@ def redeploy():
             log('[hook] rebuild FAILED, aborting')
             return
         rc = run(['incus', 'start', INSTANCE])
-        log('[hook] deploy %s' % ('done' if rc == 0 else 'START FAILED rc=%d' % rc))
+        log('[hook] deploy {}'.format('done' if rc == 0 else f'START FAILED rc={rc}'))
     except Exception as e:
-        log('[hook] deploy error: %r' % e)
+        log(f'[hook] deploy error: {e!r}')
 
 
 def update_bot():
@@ -82,9 +82,9 @@ def update_bot():
             log('[hook] rebuild FAILED, aborting')
             return
         rc = run(['incus', 'start', INSTANCE])
-        log('[hook] deploy %s' % ('done' if rc == 0 else 'START FAILED rc=%d' % rc))
+        log('[hook] deploy {}'.format('done' if rc == 0 else f'START FAILED rc={rc}'))
     except Exception as e:
-        log('[hook] deploy error: %r' % e)
+        log(f'[hook] deploy error: {e!r}')
 
 
 class H(BaseHTTPRequestHandler):
@@ -104,13 +104,14 @@ class H(BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length else b''
         sig = self.headers.get('X-Hub-Signature-256', '')
         try:
-            secret = open(SECRET_FILE, 'rb').read().strip()
+            with open(SECRET_FILE, 'rb') as f:
+                secret = f.read().strip()
         except OSError:
             secret = b''
         mac = hmac.new(secret, body, hashlib.sha256)
         expected = 'sha256=' + mac.hexdigest()
         if not secret or not sig or not hmac.compare_digest(expected, sig):
-            log('[hook] BAD signature from %s' % self.headers.get('X-Forwarded-For', self.client_address[0]))
+            log('[hook] BAD signature from {}'.format(self.headers.get('X-Forwarded-For', self.client_address[0])))
             self.send_response(403)
             self.send_header('Content-Length', '0')
             self.end_headers()
@@ -120,7 +121,7 @@ class H(BaseHTTPRequestHandler):
             payload = json.loads(body)
         except ValueError:
             payload = {}
-        log('[hook] event=%s' % event)
+        log(f'[hook] event={event}')
         if event == 'push' and payload.get('ref') == 'refs/heads/main':
             threading.Thread(target=update_bot_when_ready, daemon=True).start()
         elif event == 'workflow_run':
@@ -139,5 +140,5 @@ class H(BaseHTTPRequestHandler):
 
 
 if __name__ == '__main__':
-    log('[hook] listening on 0.0.0.0:%d' % PORT)
+    log(f'[hook] listening on 0.0.0.0:{PORT}')
     ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()
