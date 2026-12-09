@@ -2,10 +2,12 @@
 """GitHub webhook receiver for Matrimony auto-deploy.
 
 Runs on the Incus host. Validates the GitHub HMAC signature against the secret
-in /opt/matrimony-hook/.webhook-secret. When the `Image` workflow completes
-successfully on main (meaning ghcr.io/communitypokeorg/matrimony:latest was
-just rebuilt), replies 200 immediately and redeploys in the background:
-refresh the local image copy, `incus rebuild` the container, start it.
+in /opt/matrimony-hook/.webhook-secret. Deploys a freshly built image in the
+background on either trigger:
+- `workflow_run` success of the Image workflow on main, or
+- a `push` to main (polls until the refreshed image digest changes, since the
+  workflow needs a few minutes to publish).
+Deploy = refresh the local image copy, `incus rebuild` the container, start it.
 
 Run as a systemd service (matrimony-hook.service).
 """
@@ -33,6 +35,41 @@ def run(cmd):
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL)
     log('[hook] $ %s\n%s%s' % (' '.join(cmd), r.stdout[-2000:], r.stderr[-2000:]))
     return r.returncode
+
+
+def local_digest():
+    r = subprocess.run(['incus', 'image', 'info', LOCAL_ALIAS],
+                       capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    return r.stdout or ''
+
+
+def update_bot_when_ready():
+    """push event fired: the Image workflow needs a few minutes to publish.
+    Poll the local image copy until `incus image copy --refresh` reports a new
+    image, then redeploy. Gives up after ~20 minutes."""
+    import time
+    before = local_digest()
+    for _ in range(40):
+        time.sleep(30)
+        rc = subprocess.run(['incus', 'image', 'copy', REMOTE_IMAGE, 'local:', '--refresh', '--alias', LOCAL_ALIAS],
+                            capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+        now = local_digest()
+        if rc.returncode == 0 and now != before:
+            log('[hook] new image detected after push, redeploying')
+            redeploy()
+            return
+    log('[hook] gave up waiting for a new image after push')
+
+
+def redeploy():
+    try:
+        if run(['incus', 'rebuild', '-f', LOCAL_ALIAS, INSTANCE]) != 0:
+            log('[hook] rebuild FAILED, aborting')
+            return
+        rc = run(['incus', 'start', INSTANCE])
+        log('[hook] deploy %s' % ('done' if rc == 0 else 'START FAILED rc=%d' % rc))
+    except Exception as e:
+        log('[hook] deploy error: %r' % e)
 
 
 def update_bot():
@@ -84,7 +121,9 @@ class H(BaseHTTPRequestHandler):
         except ValueError:
             payload = {}
         log('[hook] event=%s' % event)
-        if event == 'workflow_run':
+        if event == 'push' and payload.get('ref') == 'refs/heads/main':
+            threading.Thread(target=update_bot_when_ready, daemon=True).start()
+        elif event == 'workflow_run':
             wr = payload.get('workflow_run') or {}
             if (payload.get('action') == 'completed'
                     and wr.get('conclusion') == 'success'
